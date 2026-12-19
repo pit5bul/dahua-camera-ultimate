@@ -21,6 +21,7 @@ import {
 } from '../settings';
 import { pickPort } from 'pick-port';
 import { redactArgs } from '../ffmpeg/redact';
+import { HttpError } from '../dahua/api';
 
 interface CameraConfig {
   name: string;
@@ -64,12 +65,14 @@ export class StreamingDelegate implements CameraStreamingDelegate {
   private activeSessions: Map<string, ActiveSession> = new Map();
   private cachedSnapshot?: Buffer;
   private cachedSnapshotTime = 0;
+  private snapshotInFlight?: Promise<Buffer>;
 
   constructor(
     hap: HAP,
     private readonly cameraConfig: CameraConfig,
     videoProcessor: string,
     private readonly log: Logger,
+    private readonly fetchSnapshot?: () => Promise<Buffer>,
   ) {
     this.hap = hap;
     this.videoProcessor = videoProcessor;
@@ -144,6 +147,27 @@ export class StreamingDelegate implements CameraStreamingDelegate {
     if (this.cachedSnapshot && now - this.cachedSnapshotTime < 3000) {
       callback(undefined, this.cachedSnapshot);
       return;
+    }
+
+    if (this.fetchSnapshot && this.videoConfig.nativeSnapshot !== false) {
+      try {
+        // Requests that arrive while a fetch is running share it instead of asking the camera again
+        this.snapshotInFlight ??= this.fetchSnapshot().finally(() => { this.snapshotInFlight = undefined; });
+        const jpeg = await this.snapshotInFlight;
+        this.cachedSnapshot = jpeg;
+        this.cachedSnapshotTime = Date.now();
+        this.log.info(`Snapshot captured from camera: ${jpeg.length} bytes`, this.cameraConfig.name);
+        callback(undefined, jpeg);
+        return;
+      } catch (err) {
+        // A rejected login would fail in FFmpeg too, and every extra failed login counts toward the camera's lockout
+        if (err instanceof HttpError && err.statusCode === 401) {
+          this.log.error(`Snapshot failed: the camera rejected the login (${err.message})`, this.cameraConfig.name);
+          callback(err);
+          return;
+        }
+        this.log.warn(`Snapshot from camera failed (${(err as Error).message}), using FFmpeg instead`, this.cameraConfig.name);
+      }
     }
 
     const source = (this.videoConfig as any).stillImageSource || (this.videoConfig as any).source;
