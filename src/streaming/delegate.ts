@@ -393,13 +393,15 @@ export class StreamingDelegate implements CameraStreamingDelegate {
               : ' -codec:a libfdk_aac -profile:a aac_eld') +
             ' -flags +global_header -f null';
         }
+        // Over cellular HomeKit asks for 60 ms Opus frames, which do not fit in 188 byte packets
+        const audioPacketSize = !copyAudio && request.audio.codec === AudioStreamingCodecType.OPUS ? 1316 : 188;
         ffmpegArgs += ` -ar ${request.audio.sample_rate}k -b:a ${request.audio.max_bit_rate}k` +
           ` -ac ${request.audio.channel} -payload_type ${'pt' in request.audio ? request.audio.pt : 110}`;
 
         ffmpegArgs += ` -ssrc ${sessionInfo.audioSSRC} -f rtp` +
           ` -srtp_out_suite AES_CM_128_HMAC_SHA1_80` +
           ` -srtp_out_params ${sessionInfo.audioSRTP.toString('base64')}` +
-          ` srtp://${sessionInfo.address}:${sessionInfo.audioPort}?rtcpport=${sessionInfo.audioPort}&localrtcpport=${sessionInfo.audioReturnPort}&pkt_size=188`;
+          ` srtp://${sessionInfo.address}:${sessionInfo.audioPort}?rtcpport=${sessionInfo.audioPort}&localrtcpport=${sessionInfo.audioReturnPort}&pkt_size=${audioPacketSize}`;
       }
     }
 
