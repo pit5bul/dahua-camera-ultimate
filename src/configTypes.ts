@@ -82,6 +82,7 @@ export interface VideoConfig {
   debugMotion?: boolean;
   source?: string;
   stillImageSource?: string;
+  nativeSnapshot?: boolean;
   maxStreams?: number;
   packetSize?: number;
   debug?: boolean;

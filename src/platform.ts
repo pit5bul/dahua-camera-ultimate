@@ -172,6 +172,7 @@ export class DahuaCameraUltimatePlatform implements DynamicPlatformPlugin {
       stillSource,
       this.ffmpegPath,
       this.log,
+      this.apiClient ? () => this.apiClient!.getSnapshot() : undefined,
     );
 
     if (isNew) {

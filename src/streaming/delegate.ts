@@ -21,6 +21,7 @@ import {
 } from '../settings';
 import { pickPort } from 'pick-port';
 import { redactArgs } from '../ffmpeg/redact';
+import { HttpError, LOGIN_RETRY_MS } from '../dahua/api';
 
 interface CameraConfig {
   name: string;
@@ -64,12 +65,15 @@ export class StreamingDelegate implements CameraStreamingDelegate {
   private activeSessions: Map<string, ActiveSession> = new Map();
   private cachedSnapshot?: Buffer;
   private cachedSnapshotTime = 0;
+  private snapshotInFlight?: Promise<Buffer>;
+  private loginRejectedUntil = 0;
 
   constructor(
     hap: HAP,
     private readonly cameraConfig: CameraConfig,
     videoProcessor: string,
     private readonly log: Logger,
+    private readonly fetchSnapshot?: () => Promise<Buffer>,
   ) {
     this.hap = hap;
     this.videoProcessor = videoProcessor;
@@ -144,6 +148,35 @@ export class StreamingDelegate implements CameraStreamingDelegate {
     if (this.cachedSnapshot && now - this.cachedSnapshotTime < 3000) {
       callback(undefined, this.cachedSnapshot);
       return;
+    }
+
+    if (now < this.loginRejectedUntil) {
+      callback(new Error('The camera rejected the login, waiting before trying again'));
+      return;
+    }
+
+    // The camera's own JPEG can't be flipped here, so flipped cameras keep using FFmpeg
+    const flipped = this.videoConfig.hflip || this.videoConfig.vflip;
+    if (this.fetchSnapshot && this.videoConfig.nativeSnapshot !== false && !flipped) {
+      try {
+        // Requests that arrive while a fetch is running share it instead of asking the camera again
+        this.snapshotInFlight ??= this.fetchSnapshot().finally(() => { this.snapshotInFlight = undefined; });
+        const jpeg = await this.snapshotInFlight;
+        this.cachedSnapshot = jpeg;
+        this.cachedSnapshotTime = Date.now();
+        this.log.info(`Snapshot captured from camera: ${jpeg.length} bytes`, this.cameraConfig.name);
+        callback(undefined, jpeg);
+        return;
+      } catch (err) {
+        // A rejected login would fail in FFmpeg too, and every extra failed login counts toward the camera's lockout
+        if (err instanceof HttpError && err.statusCode === 401) {
+          this.log.error(`Snapshot failed: the camera rejected the login (${err.message})`, this.cameraConfig.name);
+          this.loginRejectedUntil = Date.now() + LOGIN_RETRY_MS;
+          callback(err);
+          return;
+        }
+        this.log.warn(`Snapshot from camera failed (${(err as Error).message}), using FFmpeg instead`, this.cameraConfig.name);
+      }
     }
 
     const source = (this.videoConfig as any).stillImageSource || (this.videoConfig as any).source;
@@ -360,13 +393,15 @@ export class StreamingDelegate implements CameraStreamingDelegate {
               : ' -codec:a libfdk_aac -profile:a aac_eld') +
             ' -flags +global_header -f null';
         }
+        // Over cellular HomeKit asks for 60 ms Opus frames, which do not fit in 188 byte packets
+        const audioPacketSize = !copyAudio && request.audio.codec === AudioStreamingCodecType.OPUS ? 1316 : 188;
         ffmpegArgs += ` -ar ${request.audio.sample_rate}k -b:a ${request.audio.max_bit_rate}k` +
           ` -ac ${request.audio.channel} -payload_type ${'pt' in request.audio ? request.audio.pt : 110}`;
 
         ffmpegArgs += ` -ssrc ${sessionInfo.audioSSRC} -f rtp` +
           ` -srtp_out_suite AES_CM_128_HMAC_SHA1_80` +
           ` -srtp_out_params ${sessionInfo.audioSRTP.toString('base64')}` +
-          ` srtp://${sessionInfo.address}:${sessionInfo.audioPort}?rtcpport=${sessionInfo.audioPort}&localrtcpport=${sessionInfo.audioReturnPort}&pkt_size=188`;
+          ` srtp://${sessionInfo.address}:${sessionInfo.audioPort}?rtcpport=${sessionInfo.audioPort}&localrtcpport=${sessionInfo.audioReturnPort}&pkt_size=${audioPacketSize}`;
       }
     }
 

@@ -28,6 +28,7 @@ export class CameraAccessory {
     stillSource: string,
     videoProcessor: string,
     private readonly log: Logger,
+    fetchSnapshot?: () => Promise<Buffer>,
   ) {
     this.hap = api.hap;
 
@@ -60,7 +61,7 @@ export class CameraAccessory {
       videoConfig,
     };
 
-    this.streamingDelegate = new StreamingDelegate(this.hap, cameraConfig as any, videoProcessor, log);
+    this.streamingDelegate = new StreamingDelegate(this.hap, cameraConfig as any, videoProcessor, log, fetchSnapshot);
 
     if (videoConfig.recording) {
       this.log.info(`[HKSV] Recording enabled for ${cameraConfig.name}`);

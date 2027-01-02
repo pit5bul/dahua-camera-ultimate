@@ -16,6 +16,20 @@ interface DigestAuth {
  * Dahua IP Camera HTTP API client with Digest Authentication
  * Connects directly to individual cameras (not via NVR)
  */
+const SNAPSHOT_MAX_BYTES = 10 * 1024 * 1024;
+
+/** How long to leave the camera alone after it rejects the login, since every try counts toward its lockout */
+export const LOGIN_RETRY_MS = 10 * 60 * 1000;
+
+/**
+ * An HTTP error that keeps the status code, so callers can tell a rejected login (401) from other failures.
+ */
+export class HttpError extends Error {
+  constructor(readonly statusCode: number, message: string) {
+    super(message);
+  }
+}
+
 export class DahuaCameraApi {
   private readonly protocol: typeof http | typeof https;
   private digestAuth?: DigestAuth;
@@ -69,6 +83,45 @@ export class DahuaCameraApi {
   }
 
   /**
+   * Fetch a JPEG snapshot straight from the camera, without FFmpeg.
+   * Only a 200 response that really is a JPEG is accepted, so an error page is never passed on as an image.
+   */
+  async getSnapshot(timeoutMs = 8000): Promise<Buffer> {
+    let request: http.ClientRequest | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const fetchJpeg = (async () => {
+      const result = await this.requestRaw('GET', '/cgi-bin/snapshot.cgi?channel=1', false);
+      request = result.request;
+      const response = result.response;
+      if (response.statusCode !== 200) {
+        response.resume();
+        throw new HttpError(response.statusCode || 0, `HTTP ${response.statusCode}: ${response.statusMessage}`);
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of response) {
+        size += (chunk as Buffer).length;
+        if (size > SNAPSHOT_MAX_BYTES) { response.destroy(); throw new Error('snapshot larger than 10 MB'); }
+        chunks.push(chunk as Buffer);
+      }
+      const jpeg = Buffer.concat(chunks);
+      // Every JPEG starts with the bytes FF D8
+      if (jpeg.length < 2 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) throw new Error(`camera did not send a JPEG (${jpeg.length} bytes)`);
+      return jpeg;
+    })();
+    // If the timeout wins, fetchJpeg still settles later; this keeps that from being an unhandled rejection
+    fetchJpeg.catch(() => undefined);
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { request?.destroy(); reject(new Error(`timed out after ${timeoutMs / 1000}s`)); }, timeoutMs);
+    });
+    try {
+      return await Promise.race([fetchJpeg, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
    * Open a persistent connection for event stream
    * Used for motion detection events
    *
@@ -102,12 +155,12 @@ export class DahuaCameraApi {
       req?.destroy();
     };
 
-    const reconnect = (why: string) => {
+    const reconnect = (why: string, delayMs = RETRY_MS) => {
       if (closed || retry) return;
       gen++;
       teardown();
-      this.log.debug(`Event stream ${why}, reconnecting in ${RETRY_MS / 1000}s`);
-      retry = setTimeout(() => { retry = null; connect(); }, RETRY_MS);
+      this.log.debug(`Event stream ${why}, reconnecting in ${delayMs / 1000}s`);
+      retry = setTimeout(() => { retry = null; connect(); }, delayMs);
     };
 
     const arm = (my: number) => {
@@ -126,6 +179,17 @@ export class DahuaCameraApi {
       try {
         const result = await this.requestRaw('GET', path, true);
         if (closed || my !== gen) { result.response.destroy(); result.request.destroy(); return; }
+        const status = result.response.statusCode;
+        if (status !== 200) {
+          result.response.destroy();
+          result.request.destroy();
+          const rejected = status === 401;
+          onError(new HttpError(status || 0, rejected
+            ? `the camera rejected the login, trying again in ${LOGIN_RETRY_MS / 60000} minutes`
+            : `HTTP ${status}`));
+          reconnect('refused', rejected ? LOGIN_RETRY_MS : RETRY_MS);
+          return;
+        }
         request = result.request;
         response = result.response;
         response.socket?.setKeepAlive(true, 10000);
