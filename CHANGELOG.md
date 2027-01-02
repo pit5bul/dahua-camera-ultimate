@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1] - 2027-01-02
+
+No changes to how the plugin works. If you're coming from 1.0.7 or earlier, see 1.2.0 below for what's new.
+
+### 🔧 Changes
+
+- Releases are now published to npm straight from GitHub Actions using trusted publishing, with signed provenance, instead of a stored npm token
+
 ## [1.2.0] - 2027-01-02
 
 Includes everything from the GitHub releases 1.0.8 and 1.2, which were never published to npm. Thanks to @edrikk for these changes.
